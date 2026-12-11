@@ -59,6 +59,50 @@ npm run tauri build                    # build installers into src-tauri/target/
 (cd src-tauri && cargo test)
 ```
 
+## How it stores data
+
+Your notes are only ever plain `.md` files in your vault folder. Everything else is a **search index**: a SQLite database the app can throw away and rebuild at any time.
+
+| What | Where |
+|---|---|
+| Notes | Your vault folder. The app only writes the notes themselves, plus a `.trash` folder when you delete one. |
+| Index | `~/.local/share/dev.obsidianlite.app/index-<hash>.db`, one per vault, outside the vault so it never gets synced |
+| Settings, last vault, last note | The app's local storage |
+
+### What's inside the index
+
+| Table | One row per | Columns | Used for |
+|---|---|---|---|
+| `notes` | note | `id`, `path` (vault-relative), `mtime`, `size` | Knowing which files changed since last time |
+| `links` | `[[link]]` in a note | `src` (path of the linking note), `dst` (linked name, lower-case) | Backlinks, the graph, updating links on rename |
+| `tags` | tag on a note | `src` (path), `tag` (lower-case) | `#tag` search |
+| `fts` | note | `title`, `body`, with `rowid` = `notes.id` | Full-text search and unlinked mentions (SQLite FTS5) |
+
+`links.dst` stores the linked **name**, not a path: `[[Projects/Plan#Goals|my plan]]` is stored as `plan`, because Obsidian links by file name. `links` and `tags` have indexes on both columns, so lookups stay fast in big vaults.
+
+### How a note becomes rows
+
+- **Save:** the file is written, then only that note's rows are replaced: its `notes` row, its `fts` text, its `links` and its `tags`.
+- **Create:** the new file is created only if no file with that name exists, so nothing is ever overwritten, then the note is indexed (empty).
+- **Rename / move:** the file is moved and re-indexed under its new path. If its name changed, the `links` table finds every note that links to the old name, and those `[[links]]` are rewritten, keeping any `#heading` and `|alias`. This is skipped if another note still has the old name, since those links might mean that note.
+- **Delete:** the file moves to `.trash` and its rows are removed.
+- **Lookups:** each one is a single query.
+  - Backlinks: `links` where `dst` is this note's name
+  - Search: `fts MATCH` with each word as a prefix
+  - `#tag`: `tags` by prefix
+  - Unlinked mentions: an `fts` phrase search on the note's name, minus the notes that already link to it
+  - Graph: `notes` + `links`, matched up by name
+
+### How the index stays in sync with the disk
+
+- **Opening a vault:** the folder is scanned (skipping dot-folders like `.git`, `.obsidian`, `.trash`, and `node_modules`) and the note list shows straight away. Then, in the background:
+  - each file's `mtime` and `size` are compared with the `notes` table, and only changed files are read
+  - changed files are read by up to 8 threads in parallel, and one thread writes them in a single transaction
+  - rows for files that no longer exist are removed
+- **Changes from other apps** (another editor, git pull, sync): every folder in the vault has its own file watcher, so ignored folders cost nothing. After a burst of changes goes quiet for 300 ms, the same check runs again: rescan, then re-index only what changed.
+- **App updates:** the database records a schema version (`PRAGMA user_version`). If a new version of the app changes the tables, the old index is dropped and rebuilt from the notes.
+- The database runs in WAL mode, so a save can happen while the background indexer is writing.
+
 ## Layout
 
 ```
