@@ -1,21 +1,37 @@
 // Obsidian Lite backend: list notes, read/write them, and keep a SQLite index
-// (full-text search + links) so nothing has to be held in RAM or rescanned.
+// (full-text search, links, tags) so nothing has to be held in RAM or rescanned.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use notify::{EventKind, RecursiveMode, Watcher};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use std::{fs, thread};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
-/// The open vault: (root folder, index database file).
+/// Bump when the index tables change: old index files are then rebuilt from scratch.
+const SCHEMA: i64 = 2;
+
+struct Open {
+    root: PathBuf,
+    db: PathBuf,
+    watcher: mpsc::Sender<Msg>,
+}
+
 #[derive(Default)]
-struct Vault(Mutex<Option<(PathBuf, PathBuf)>>);
+struct Vault(Mutex<Option<Open>>);
+
+enum Msg {
+    Changed,
+    Stop,
+}
 
 #[derive(Serialize)]
 struct Hit {
@@ -23,10 +39,23 @@ struct Hit {
     snippet: String,
 }
 
+#[derive(Serialize)]
+struct Opened {
+    root: String,
+    files: Vec<String>,
+}
+
 #[derive(Serialize, Clone)]
 struct Indexed {
-    total: usize,
-    changed: usize,
+    root: String,
+    files: Vec<String>,
+    changed: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Graph {
+    nodes: Vec<String>,
+    edges: Vec<(usize, usize)>,
 }
 
 type Res<T> = Result<T, String>;
@@ -34,59 +63,195 @@ fn err(e: impl ToString) -> String {
     e.to_string()
 }
 
-// ---------- index ----------
+// ---------- reading the vault ----------
 
-fn db(path: &Path) -> rusqlite::Result<Connection> {
-    let c = Connection::open(path)?;
-    c.busy_timeout(std::time::Duration::from_secs(5))?; // a save can wait while the indexer writes
-    c.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
-    c.pragma_update(None, "synchronous", "NORMAL")?;
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime INTEGER, size INTEGER);
-         CREATE TABLE IF NOT EXISTS links(src TEXT, dst TEXT);
-         CREATE INDEX IF NOT EXISTS links_src ON links(src);
-         CREATE INDEX IF NOT EXISTS links_dst ON links(dst);
-         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, body);",
-    )?;
-    Ok(c)
-}
+type Files = Vec<(String, i64, i64)>; // (relative path, mtime ms, size)
 
-/// All .md files under `dir` as (relative path, mtime ms, size). Skips dot-folders
-/// (.git, .obsidian, .trash) and node_modules; doesn't follow symlinked folders.
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, i64, i64)>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            if !name.starts_with('.') && name != "node_modules" {
-                walk(root, &e.path(), out);
+/// Every .md file and every folder in the vault. Skips dot-folders (.git, .obsidian,
+/// .trash) and node_modules; doesn't follow symlinked folders.
+fn scan(root: &Path) -> (Files, HashSet<PathBuf>) {
+    fn walk(root: &Path, dir: &Path, files: &mut Files, dirs: &mut HashSet<PathBuf>) {
+        dirs.insert(dir.to_path_buf());
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !skip_dir(&name) {
+                    walk(root, &e.path(), files, dirs);
+                }
+            } else if name.ends_with(".md") {
+                let Ok(m) = e.metadata() else { continue };
+                let rel = e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                files.push((rel, mtime(&m), m.len() as i64));
             }
-        } else if name.ends_with(".md") {
-            let Ok(m) = e.metadata() else { continue };
-            let mtime = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
-            let rel = e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-            out.push((rel, mtime, m.len() as i64));
         }
     }
+    let (mut files, mut dirs) = (vec![], HashSet::new());
+    walk(root, root, &mut files, &mut dirs);
+    files.sort();
+    (files, dirs)
+}
+
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
+}
+
+fn mtime(m: &fs::Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// A file anywhere in the vault by name ("pic.png") or vault path ("img/pic.png"), like Obsidian embeds.
+// ponytail: walks the vault per lookup; index attachments too if previews with many embeds get slow
+fn find_file(root: &Path, name: &str) -> Option<PathBuf> {
+    let direct = root.join(name);
+    if Path::new(name).components().all(|c| matches!(c, Component::Normal(_))) && direct.is_file() {
+        return Some(direct);
+    }
+    let want = Path::new(name).file_name()?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() && !skip_dir(&e.file_name().to_string_lossy()) {
+                stack.push(e.path());
+            } else if ft.is_file() && e.file_name() == want {
+                return Some(e.path());
+            }
+        }
+    }
+    None
+}
+
+/// Turn a vault-relative path from the UI into a real path, refusing anything that escapes the vault.
+fn resolve(root: &Path, rel: &str) -> Res<PathBuf> {
+    let p = Path::new(rel);
+    if !rel.ends_with(".md") || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(format!("Not a note path: {rel}"));
+    }
+    Ok(root.join(p))
+}
+
+// ---------- parsing notes ----------
+
+/// The name part of a [[link]] target, lower-cased: "dir/Note.md#Head" -> "note".
+fn link_name(target: &str) -> String {
+    let target = target.split(['|', '#']).next().unwrap_or("").trim();
+    target.rsplit('/').next().unwrap_or("").trim_end_matches(".md").to_lowercase()
 }
 
 /// Lower-cased note names this text links to: [[Note]], [[folder/Note|alias]], [[Note#heading]].
 fn links(text: &str) -> Vec<String> {
     text.split("[[")
         .skip(1)
-        .filter_map(|s| {
-            let inner = &s[..s.find("]]")?];
-            let target = inner.split(['|', '#']).next()?.trim();
-            let name = target.rsplit('/').next()?.trim_end_matches(".md");
-            (!name.is_empty()).then(|| name.to_lowercase())
-        })
+        .filter_map(|s| Some(link_name(&s[..s.find("]]")?])))
+        .filter(|n| !n.is_empty())
         .collect()
+}
+
+/// Rewrite [[links]] that point at note name `old` to point at `new`, keeping #headings and |aliases.
+/// Returns None when nothing changed.
+fn relink(text: &str, old: &str, new: &str) -> Option<String> {
+    let (mut out, mut rest, mut changed) = (String::with_capacity(text.len()), text, false);
+    while let Some(i) = rest.find("[[") {
+        out.push_str(&rest[..i + 2]);
+        rest = &rest[i + 2..];
+        let Some(j) = rest.find("]]") else { break };
+        let inner = &rest[..j];
+        let cut = inner.find(['|', '#']).unwrap_or(inner.len());
+        if link_name(inner) == old {
+            out.push_str(new);
+            out.push_str(&inner[cut..]);
+            changed = true;
+        } else {
+            out.push_str(inner);
+        }
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// Lower-cased tags: inline #tag / #nested/tag (not inside ``` code blocks, not all digits),
+/// plus `tags:` in YAML frontmatter (`tags: [a, b]`, `tags: a, b`, or a `- a` list).
+fn tags(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let ok = |t: &str| !t.is_empty() && !t.chars().all(|c| c.is_ascii_digit());
+    let mut lines = text.lines().peekable();
+
+    if lines.peek() == Some(&"---") {
+        lines.next();
+        let mut in_tags = false;
+        for line in lines.by_ref() {
+            if line == "---" {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("tags:") {
+                in_tags = v.trim().is_empty();
+                out.extend(v.split(|c| matches!(c, ',' | '[' | ']' | ' ')).map(|t| t.trim_matches(['"', '\'', '#'])).filter(|t| ok(t)).map(str::to_lowercase));
+            } else if let (true, Some(v)) = (in_tags, line.trim_start().strip_prefix("- ")) {
+                let t = v.trim().trim_matches(['"', '\'', '#']);
+                if ok(t) {
+                    out.push(t.to_lowercase());
+                }
+            } else {
+                in_tags = false;
+            }
+        }
+    }
+
+    let mut fence = false;
+    for line in lines {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+        }
+        if fence {
+            continue;
+        }
+        for (i, _) in line.match_indices('#') {
+            if i > 0 && !line[..i].ends_with(char::is_whitespace) {
+                continue; // "a#b", URL fragments, "##"
+            }
+            let t: String = line[i + 1..].chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')).collect();
+            if ok(&t) {
+                out.push(t.to_lowercase());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A note's link name: "folder/My Note.md" -> "my note" (Obsidian links by file name).
 fn stem(rel: &str) -> String {
     Path::new(rel).file_stem().map_or(String::new(), |s| s.to_string_lossy().to_lowercase())
+}
+
+// ---------- index ----------
+
+fn db(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(5))?; // a save can wait while the indexer writes
+    c.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    c.pragma_update(None, "synchronous", "NORMAL")?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA {
+        c.execute_batch("DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags; DROP TABLE IF EXISTS fts;")?;
+        c.pragma_update(None, "user_version", SCHEMA)?;
+    }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime INTEGER, size INTEGER);
+         CREATE TABLE IF NOT EXISTS links(src TEXT, dst TEXT);
+         CREATE TABLE IF NOT EXISTS tags(src TEXT, tag TEXT);
+         CREATE INDEX IF NOT EXISTS links_src ON links(src);
+         CREATE INDEX IF NOT EXISTS links_dst ON links(dst);
+         CREATE INDEX IF NOT EXISTS tags_src ON tags(src);
+         CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
+         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, body);",
+    )?;
+    Ok(c)
 }
 
 fn index_note(c: &Connection, rel: &str, mtime: i64, size: i64, text: &str) -> rusqlite::Result<()> {
@@ -102,6 +267,10 @@ fn index_note(c: &Connection, rel: &str, mtime: i64, size: i64, text: &str) -> r
     for dst in links(text) {
         c.execute("INSERT INTO links(src, dst) VALUES(?1, ?2)", params![rel, dst])?;
     }
+    c.execute("DELETE FROM tags WHERE src = ?1", [rel])?;
+    for tag in tags(text) {
+        c.execute("INSERT INTO tags(src, tag) VALUES(?1, ?2)", params![rel, tag])?;
+    }
     Ok(())
 }
 
@@ -109,51 +278,184 @@ fn remove_note(c: &Connection, rel: &str) -> rusqlite::Result<()> {
     c.execute("DELETE FROM fts WHERE rowid = (SELECT id FROM notes WHERE path = ?1)", [rel])?;
     c.execute("DELETE FROM notes WHERE path = ?1", [rel])?;
     c.execute("DELETE FROM links WHERE src = ?1", [rel])?;
+    c.execute("DELETE FROM tags WHERE src = ?1", [rel])?;
     Ok(())
 }
 
-/// Bring the index in line with the disk. Only files whose mtime/size changed are read,
-/// so reopening a vault is nearly free. Returns (notes on disk, notes re-indexed).
-// ponytail: one thread reads files one by one; read in parallel if first index of huge vaults is slow
-fn index_all(root: &Path, db_path: &Path) -> rusqlite::Result<(usize, usize)> {
-    let mut files = vec![];
-    walk(root, root, &mut files);
+/// Bring the index in line with the disk. Only files whose mtime/size changed are read
+/// (in parallel), so reopening a vault is nearly free. Returns the re-indexed paths.
+fn index_all(root: &Path, db_path: &Path, files: &Files) -> rusqlite::Result<Vec<String>> {
     let mut c = db(db_path)?;
     let tx = c.transaction()?;
     let known: HashMap<String, (i64, i64)> = tx
         .prepare("SELECT path, mtime, size FROM notes")?
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
         .collect::<Result<_, _>>()?;
-    let mut changed = 0;
-    for (rel, mtime, size) in &files {
-        if known.get(rel) == Some(&(*mtime, *size)) {
-            continue;
+    let todo: Vec<_> = files.iter().filter(|(rel, m, s)| known.get(rel) != Some(&(*m, *s))).collect();
+
+    // Reader threads load files; this thread writes them to SQLite (one writer, one transaction).
+    // The bounded channel keeps at most 64 files in memory at a time.
+    let mut changed = vec![];
+    let (send, recv) = mpsc::sync_channel(64);
+    let threads = thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    thread::scope(|s| -> rusqlite::Result<()> {
+        for chunk in todo.chunks(todo.len().div_ceil(threads).max(1)) {
+            let send = send.clone();
+            s.spawn(move || {
+                for f in chunk {
+                    if let Ok(text) = fs::read_to_string(root.join(&f.0)) {
+                        if send.send((*f, text)).is_err() {
+                            return; // writer stopped on an error
+                        }
+                    }
+                }
+            });
         }
-        let Ok(text) = fs::read_to_string(root.join(rel)) else { continue };
-        index_note(&tx, rel, *mtime, *size, &text)?;
-        changed += 1;
-    }
+        drop(send);
+        for ((rel, m, s), text) in recv {
+            index_note(&tx, rel, *m, *s, &text)?;
+            changed.push(rel.clone());
+        }
+        Ok(())
+    })?;
+
     let on_disk: HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
     for rel in known.keys().filter(|p| !on_disk.contains(p.as_str())) {
         remove_note(&tx, rel)?;
     }
     tx.commit()?;
-    Ok((files.len(), changed))
+    Ok(changed)
 }
 
-/// Turn a vault-relative path from the UI into a real path, refusing anything that escapes the vault.
-fn resolve(root: &Path, rel: &str) -> Res<PathBuf> {
-    let p = Path::new(rel);
-    if !rel.ends_with(".md") || p.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(format!("Not a note path: {rel}"));
+/// Background thread per open vault: index, then re-index whenever files change on disk
+/// (edits from other apps, git pull, sync). Watches each folder on its own, so ignored
+/// folders like .git and node_modules cost nothing.
+fn watch_vault(app: AppHandle, root: PathBuf, db_path: PathBuf, send: mpsc::Sender<Msg>, recv: mpsc::Receiver<Msg>) {
+    let mut watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        if e.is_ok_and(|e| !matches!(e.kind, EventKind::Access(_))) {
+            let _ = send.send(Msg::Changed);
+        }
+    })
+    .map_err(|e| eprintln!("file watching unavailable: {e}"))
+    .ok();
+    let mut watched = HashSet::new();
+    loop {
+        let (files, dirs) = scan(&root);
+        if let Some(w) = watcher.as_mut() {
+            for d in dirs.difference(&watched) {
+                let _ = w.watch(d, RecursiveMode::NonRecursive);
+            }
+            for d in watched.difference(&dirs) {
+                let _ = w.unwatch(d);
+            }
+            watched = dirs;
+        }
+        match index_all(&root, &db_path, &files) {
+            Ok(changed) => {
+                let files = files.into_iter().map(|f| f.0).collect();
+                let _ = app.emit("indexed", Indexed { root: root.to_string_lossy().into_owned(), files, changed });
+            }
+            Err(e) => eprintln!("indexing failed: {e}"),
+        }
+        // Wait for a change, then until things are quiet for 300 ms (saves come in bursts).
+        if !matches!(recv.recv(), Ok(Msg::Changed)) {
+            return;
+        }
+        loop {
+            match recv.recv_timeout(Duration::from_millis(300)) {
+                Ok(Msg::Changed) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                _ => return,
+            }
+        }
     }
-    Ok(root.join(p))
+}
+
+// ---------- markdown preview ----------
+
+/// Markdown to HTML for reading mode. Raw HTML in notes is shown as text, never run, and links
+/// are rewritten so the UI can route them: `wiki:Note` (open note), `embed:/abs/path` (vault image),
+/// http(s)/mailto (system browser). Other schemes become "#".
+fn render(root: &Path, text: &str) -> String {
+    use pulldown_cmark::{html, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+    const IMAGE: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"];
+
+    let has_scheme = |d: &str| d.split('/').next().is_some_and(|s| s.contains(':'));
+    let link = |t: LinkType, d: CowStr<'_>| -> String {
+        match () {
+            _ if matches!(t, LinkType::WikiLink { .. }) => format!("wiki:{d}"),
+            _ if ["http://", "https://", "mailto:"].iter().any(|p| d.starts_with(p)) || d.starts_with('#') => d.to_string(),
+            _ if !has_scheme(&d) => format!("wiki:{d}"), // [text](Other%20note.md)
+            _ => "#".into(),
+        }
+    };
+    let image = |d: CowStr<'_>| -> Option<String> {
+        if d.starts_with("https://") || d.starts_with("http://") {
+            return Some(d.to_string());
+        }
+        let ext = Path::new(&*d).extension()?.to_string_lossy().to_lowercase();
+        let name = d.replace("%20", " ");
+        IMAGE.contains(&ext.as_str()).then(|| find_file(root, &name)).flatten().map(|p| format!("embed:{}", p.display()))
+    };
+
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let (mut in_meta, mut note_embed) = (false, false);
+    let events = Parser::new_ext(text, opts).filter_map(|ev| {
+        Some(match ev {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                in_meta = true;
+                return None;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                in_meta = false;
+                return None;
+            }
+            _ if in_meta => return None, // frontmatter isn't shown
+            Event::Html(s) | Event::InlineHtml(s) => Event::Text(s),
+            Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
+                Event::Start(Tag::Link { dest_url: link(link_type, dest_url).into(), link_type, title, id })
+            }
+            // ![[pic.png]] / ![](pic.png) -> the vault file; ![[Other note]] -> a link to it
+            Event::Start(Tag::Image { link_type, dest_url, title, id }) => match image(dest_url.clone()) {
+                Some(src) => Event::Start(Tag::Image { link_type, dest_url: src.into(), title, id }),
+                None => {
+                    note_embed = true;
+                    Event::Start(Tag::Link { dest_url: format!("wiki:{dest_url}").into(), link_type, title, id })
+                }
+            },
+            Event::End(TagEnd::Image) if note_embed => {
+                note_embed = false;
+                Event::End(TagEnd::Link)
+            }
+            e => e,
+        })
+    });
+    let mut out = String::with_capacity(text.len() * 3 / 2);
+    html::push_html(&mut out, events);
+    out
 }
 
 // ---------- commands called from the UI ----------
 
 fn vault(state: &State<Vault>) -> Res<(PathBuf, PathBuf)> {
-    state.0.lock().unwrap().clone().ok_or_else(|| "No vault open".into())
+    state.0.lock().unwrap().as_ref().map(|o| (o.root.clone(), o.db.clone())).ok_or_else(|| "No vault open".into())
+}
+
+/// First column of every row.
+fn col<T: rusqlite::types::FromSql>(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Res<Vec<T>> {
+    let mut stmt = c.prepare(sql).map_err(err)?;
+    let rows = stmt.query_map(p, |r| r.get(0)).map_err(err)?;
+    rows.collect::<Result<_, _>>().map_err(err)
+}
+
+fn file_mtime(p: &Path) -> Res<(i64, i64)> {
+    let m = fs::metadata(p).map_err(err)?;
+    Ok((mtime(&m), m.len() as i64))
 }
 
 /// Native folder picker. async so it runs off the main thread (blocking there would freeze the dialog).
@@ -162,10 +464,19 @@ async fn pick_vault(app: AppHandle) -> Option<String> {
     app.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Open a vault: return its note list right away, then index in the background
-/// and emit "indexed" when done, so the UI never waits on indexing.
+/// A vault folder, and optionally a note in it, given on the command line:
+/// `obsidian-lite ~/Notes` or `obsidian-lite ~/Notes "Projects/Plan.md"`.
 #[tauri::command]
-fn open_vault(app: AppHandle, state: State<Vault>, root: String) -> Res<Vec<String>> {
+fn startup_vault() -> Option<(String, Option<String>)> {
+    let mut args = std::env::args().skip(1);
+    let vault = args.next().filter(|a| Path::new(a).is_dir())?;
+    Some((vault, args.next()))
+}
+
+/// Open a vault: return its note list right away; indexing and watching run in the background
+/// and emit "indexed" each time they finish, so the UI never waits on them.
+#[tauri::command]
+fn open_vault(app: AppHandle, state: State<Vault>, root: String) -> Res<Opened> {
     let root = fs::canonicalize(&root).map_err(err)?;
     if !root.is_dir() {
         return Err(format!("Not a folder: {}", root.display()));
@@ -177,18 +488,17 @@ fn open_vault(app: AppHandle, state: State<Vault>, root: String) -> Res<Vec<Stri
     let dir = app.path().app_data_dir().map_err(err)?;
     fs::create_dir_all(&dir).map_err(err)?;
     let db_path = dir.join(format!("index-{:016x}.db", h.finish()));
-    *state.0.lock().unwrap() = Some((root.clone(), db_path.clone()));
+    app.asset_protocol_scope().allow_directory(&root, true).map_err(err)?; // images in reading mode
 
-    let mut files = vec![];
-    walk(&root, &root, &mut files);
-    let mut paths: Vec<String> = files.into_iter().map(|f| f.0).collect();
-    paths.sort();
-
-    thread::spawn(move || match index_all(&root, &db_path) {
-        Ok((total, changed)) => drop(app.emit("indexed", Indexed { total, changed })),
-        Err(e) => eprintln!("indexing failed: {e}"),
-    });
-    Ok(paths)
+    let (send, recv) = mpsc::channel();
+    let old = state.0.lock().unwrap().replace(Open { root: root.clone(), db: db_path.clone(), watcher: send.clone() });
+    if let Some(old) = old {
+        let _ = old.watcher.send(Msg::Stop);
+    }
+    let files = scan(&root).0.into_iter().map(|f| f.0).collect();
+    let opened = Opened { root: root.to_string_lossy().into_owned(), files };
+    thread::spawn(move || watch_vault(app, root, db_path, send, recv));
+    Ok(opened)
 }
 
 #[tauri::command]
@@ -203,33 +513,110 @@ fn write_note(state: State<Vault>, path: String, text: String) -> Res<()> {
     let (root, db_path) = vault(&state)?;
     let full = resolve(&root, &path)?;
     fs::write(&full, &text).map_err(err)?;
-    let m = fs::metadata(&full).map_err(err)?;
-    let mtime = m.modified().map_err(err)?.duration_since(UNIX_EPOCH).map_err(err)?.as_millis() as i64;
-    index_note(&db(&db_path).map_err(err)?, &path, mtime, m.len() as i64, &text).map_err(err)
+    let (m, s) = file_mtime(&full)?;
+    index_note(&db(&db_path).map_err(err)?, &path, m, s, &text).map_err(err)
 }
 
-/// Full-text search over note titles and bodies. Each word is matched as a prefix.
+/// Create an empty note (and its folders). Fails if it already exists, so nothing is overwritten.
+#[tauri::command]
+fn create_note(state: State<Vault>, path: String) -> Res<()> {
+    let (root, db_path) = vault(&state)?;
+    let full = resolve(&root, &path)?;
+    fs::create_dir_all(full.parent().unwrap()).map_err(err)?;
+    fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(|e| format!("{path}: {e}"))?;
+    let (m, s) = file_mtime(&full)?;
+    index_note(&db(&db_path).map_err(err)?, &path, m, s, "").map_err(err)
+}
+
+/// Rename or move a note. If its name changed, [[links]] to it in other notes are updated too
+/// (skipped when another note has the old name, since those links may mean that one).
+/// Returns the notes whose text was rewritten.
+#[tauri::command]
+fn rename_note(state: State<Vault>, from: String, to: String) -> Res<Vec<String>> {
+    let (root, db_path) = vault(&state)?;
+    let (src, dst) = (resolve(&root, &from)?, resolve(&root, &to)?);
+    if from == to {
+        return Ok(vec![]);
+    }
+    // Refuse to overwrite another note (a case-only rename of the same file is fine).
+    if dst.exists() && fs::canonicalize(&dst).ok() != fs::canonicalize(&src).ok() {
+        return Err(format!("{to} already exists"));
+    }
+    fs::create_dir_all(dst.parent().unwrap()).map_err(err)?;
+    fs::rename(&src, &dst).map_err(err)?;
+
+    let c = db(&db_path).map_err(err)?;
+    remove_note(&c, &from).map_err(err)?;
+    let text = fs::read_to_string(&dst).map_err(err)?;
+    let (m, s) = file_mtime(&dst)?;
+    index_note(&c, &to, m, s, &text).map_err(err)?;
+
+    let (old, new) = (stem(&from), Path::new(&to).file_stem().unwrap().to_string_lossy().into_owned());
+    let mut rewritten = vec![];
+    let same_name_left = col::<String>(&c, "SELECT path FROM notes", [])?.iter().any(|p| stem(p) == old);
+    if old == new.to_lowercase() || same_name_left {
+        return Ok(rewritten);
+    }
+    let sources: Vec<String> = col(&c, "SELECT DISTINCT src FROM links WHERE dst = ?1", [&old])?;
+    for rel in sources {
+        let full = resolve(&root, &rel)?;
+        let Ok(text) = fs::read_to_string(&full) else { continue };
+        if let Some(text) = relink(&text, &old, &new) {
+            fs::write(&full, &text).map_err(err)?;
+            let (m, s) = file_mtime(&full)?;
+            index_note(&c, &rel, m, s, &text).map_err(err)?;
+            rewritten.push(rel);
+        }
+    }
+    Ok(rewritten)
+}
+
+/// Delete = move into the vault's .trash folder (like Obsidian), so it can be recovered.
+#[tauri::command]
+fn delete_note(state: State<Vault>, path: String) -> Res<()> {
+    let (root, db_path) = vault(&state)?;
+    let full = resolve(&root, &path)?;
+    let trash = root.join(".trash");
+    fs::create_dir_all(&trash).map_err(err)?;
+    let name = full.file_stem().unwrap().to_string_lossy().into_owned();
+    let mut dst = trash.join(format!("{name}.md"));
+    for n in 1.. {
+        if !dst.exists() {
+            break;
+        }
+        dst = trash.join(format!("{name} {n}.md"));
+    }
+    fs::rename(&full, &dst).map_err(err)?;
+    remove_note(&db(&db_path).map_err(err)?, &path).map_err(err)
+}
+
+/// Full-text search over note titles and bodies (each word matches as a prefix).
+/// A query starting with # searches tags instead: "#proj" finds #project and #project/x.
 #[tauri::command]
 fn search(state: State<Vault>, q: String) -> Res<Vec<Hit>> {
     let (_, db_path) = vault(&state)?;
+    let c = db(&db_path).map_err(err)?;
+    let q = q.trim();
+    if let Some(tag) = q.strip_prefix('#') {
+        let mut stmt = c
+            .prepare("SELECT src, group_concat('#' || tag, ' ') FROM tags WHERE tag LIKE ?1 || '%' GROUP BY src ORDER BY src LIMIT 200")
+            .map_err(err)?;
+        let hits = stmt.query_map([tag.to_lowercase()], |r| Ok(Hit { path: r.get(0)?, snippet: r.get(1)? })).map_err(err)?;
+        return hits.collect::<Result<_, _>>().map_err(err);
+    }
     // Quote every word so characters like - : * in the query can't break FTS syntax.
     let query: Vec<String> = q.split_whitespace().map(|w| format!("\"{}\"*", w.replace('"', "\"\""))).collect();
     if query.is_empty() {
         return Ok(vec![]);
     }
-    let c = db(&db_path).map_err(err)?;
     let mut stmt = c
         .prepare(
             "SELECT n.path, snippet(fts, 1, '', '', '…', 12) FROM fts
              JOIN notes n ON n.id = fts.rowid WHERE fts MATCH ?1 ORDER BY rank LIMIT 50",
         )
         .map_err(err)?;
-    let hits = stmt
-        .query_map([query.join(" ")], |r| Ok(Hit { path: r.get(0)?, snippet: r.get(1)? }))
-        .map_err(err)?
-        .collect::<Result<_, _>>()
-        .map_err(err)?;
-    Ok(hits)
+    let hits = stmt.query_map([query.join(" ")], |r| Ok(Hit { path: r.get(0)?, snippet: r.get(1)? })).map_err(err)?;
+    hits.collect::<Result<_, _>>().map_err(err)
 }
 
 /// Notes that link to `path`: one indexed lookup instead of scanning the vault.
@@ -237,16 +624,91 @@ fn search(state: State<Vault>, q: String) -> Res<Vec<Hit>> {
 fn backlinks(state: State<Vault>, path: String) -> Res<Vec<String>> {
     let (_, db_path) = vault(&state)?;
     let c = db(&db_path).map_err(err)?;
-    let mut stmt = c.prepare("SELECT DISTINCT src FROM links WHERE dst = ?1 AND src <> ?2 ORDER BY src").map_err(err)?;
-    let rows = stmt.query_map(params![stem(&path), path], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
-    Ok(rows)
+    col(&c, "SELECT DISTINCT src FROM links WHERE dst = ?1 AND src <> ?2 ORDER BY src", params![stem(&path), path])
+}
+
+/// Notes that mention this note's name without linking to it. Uses the search index,
+/// and only runs when the user opens the "Unlinked mentions" section.
+#[tauri::command]
+fn unlinked(state: State<Vault>, path: String) -> Res<Vec<Hit>> {
+    let (_, db_path) = vault(&state)?;
+    let c = db(&db_path).map_err(err)?;
+    let title = Path::new(&path).file_stem().map(|s| s.to_string_lossy().replace('"', "\"\"")).unwrap_or_default();
+    let mut stmt = c
+        .prepare(
+            "SELECT n.path, snippet(fts, 1, '', '', '…', 12) FROM fts JOIN notes n ON n.id = fts.rowid
+             WHERE fts MATCH ?1 AND n.path <> ?2 AND n.path NOT IN (SELECT src FROM links WHERE dst = ?3)
+             ORDER BY rank LIMIT 50",
+        )
+        .map_err(err)?;
+    let hits = stmt
+        .query_map(params![format!("body : \"{title}\""), path, stem(&path)], |r| Ok(Hit { path: r.get(0)?, snippet: r.get(1)? }))
+        .map_err(err)?;
+    hits.collect::<Result<_, _>>().map_err(err)
+}
+
+/// Every note and every link between notes, for the graph view. Built only when it's opened.
+#[tauri::command]
+fn graph(state: State<Vault>) -> Res<Graph> {
+    let (_, db_path) = vault(&state)?;
+    let c = db(&db_path).map_err(err)?;
+    let nodes: Vec<String> = col(&c, "SELECT path FROM notes ORDER BY path", [])?;
+    let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, p)| (p.as_str(), i)).collect();
+    let mut by_name = HashMap::new();
+    for (i, p) in nodes.iter().enumerate() {
+        by_name.entry(stem(p)).or_insert(i);
+    }
+    let mut stmt = c.prepare("SELECT src, dst FROM links").map_err(err)?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(err)?;
+    let links: Vec<(String, String)> = rows.collect::<Result<_, _>>().map_err(err)?;
+    let mut edges: Vec<(usize, usize)> = links
+        .iter()
+        .filter_map(|(s, d)| Some((*index.get(s.as_str())?, *by_name.get(d)?)))
+        .filter(|(a, b)| a != b)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    edges.sort();
+    Ok(Graph { nodes, edges })
+}
+
+/// HTML for reading mode (see `render`).
+#[tauri::command]
+fn render_note(state: State<Vault>, text: String) -> Res<String> {
+    let (root, _) = vault(&state)?;
+    Ok(render(&root, &text))
+}
+
+/// Open a web or mail link in the system's default app.
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Res<()> {
+    if !["http://", "https://", "mailto:"].iter().any(|p| url.starts_with(p)) {
+        return Err(format!("Not opening {url}"));
+    }
+    app.opener().open_url(url, None::<&str>).map_err(err)
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(Vault::default())
-        .invoke_handler(tauri::generate_handler![pick_vault, open_vault, read_note, write_note, search, backlinks])
+        .invoke_handler(tauri::generate_handler![
+            pick_vault,
+            startup_vault,
+            open_vault,
+            read_note,
+            write_note,
+            create_note,
+            rename_note,
+            delete_note,
+            search,
+            backlinks,
+            unlinked,
+            graph,
+            render_note,
+            open_url
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Obsidian Lite");
 }
@@ -261,6 +723,20 @@ mod tests {
     }
 
     #[test]
+    fn relink_keeps_alias_and_heading() {
+        let text = "[[Old]] [[dir/old#H|shown]] [[Other]] [[Old";
+        assert_eq!(relink(text, "old", "New").unwrap(), "[[New]] [[New#H|shown]] [[Other]] [[Old");
+        assert_eq!(relink("[[Other]]", "old", "New"), None);
+    }
+
+    #[test]
+    fn tags_parse() {
+        let text = "---\ntags: [Alpha, \"beta\"]\naliases:\n  - x\n---\n# Heading\n#gamma and #nested/tag, not a#b or #123 or ##\n```\n#include\n```\n#Gamma";
+        assert_eq!(tags(text), ["alpha", "beta", "gamma", "nested/tag"]);
+        assert_eq!(tags("---\ntags:\n  - one\n  - two\ntitle: x\n---\nbody"), ["one", "two"]);
+    }
+
+    #[test]
     fn resolve_stays_in_vault() {
         let root = Path::new("/vault");
         assert_eq!(resolve(root, "a/b.md").unwrap(), Path::new("/vault/a/b.md"));
@@ -270,31 +746,51 @@ mod tests {
     }
 
     #[test]
+    fn render_is_safe_and_routes_links() {
+        let root = std::env::temp_dir();
+        let html = render(&root, "[[Note|alias]] [x](javascript:alert(1)) [w](https://a.b) <script>bad()</script> ![[Other]]");
+        assert!(html.contains(r#"<a href="wiki:Note">alias</a>"#), "{html}");
+        assert!(html.contains(r##"<a href="#">x</a>"##), "{html}");
+        assert!(html.contains(r#"href="https://a.b""#), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains(r#"<a href="wiki:Other">"#), "{html}");
+        assert!(!render(&root, "---\nsecret: 1\n---\nbody").contains("secret"));
+    }
+
+    #[test]
     fn index_search_backlinks() {
         let dir = std::env::temp_dir().join(format!("obsidian-lite-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
-        fs::write(dir.join("Home.md"), "Welcome. See [[Ideas]].").unwrap();
+        fs::write(dir.join("Home.md"), "Welcome. See [[Ideas]]. #start").unwrap();
         fs::write(dir.join("sub/Ideas.md"), "A rocket idea, linked from nowhere else.").unwrap();
+        fs::write(dir.join("Plain.md"), "These ideas are not linked.").unwrap();
         fs::write(dir.join(".git/skip.md"), "[[Ideas]]").unwrap();
         let db_path = dir.join("index.db");
 
-        assert_eq!(index_all(&dir, &db_path).unwrap(), (2, 2));
-        assert_eq!(index_all(&dir, &db_path).unwrap(), (2, 0), "unchanged files are not re-read");
+        let files = scan(&dir).0;
+        assert_eq!(files.len(), 3, ".git is skipped");
+        assert_eq!(index_all(&dir, &db_path, &files).unwrap().len(), 3);
+        assert!(index_all(&dir, &db_path, &files).unwrap().is_empty(), "unchanged files are not re-read");
 
         let c = db(&db_path).unwrap();
-        let src: String = c.query_row("SELECT src FROM links WHERE dst = 'ideas'", [], |r| r.get(0)).unwrap();
-        assert_eq!(src, "Home.md");
-        let hit: String = c
-            .query_row("SELECT n.path FROM fts JOIN notes n ON n.id = fts.rowid WHERE fts MATCH '\"rock\"*'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(hit, "sub/Ideas.md");
+        let one = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT src FROM links WHERE dst = 'ideas'"), "Home.md");
+        assert_eq!(one("SELECT src FROM tags WHERE tag = 'start'"), "Home.md");
+        assert_eq!(one("SELECT n.path FROM fts JOIN notes n ON n.id = fts.rowid WHERE fts MATCH '\"rock\"*'"), "sub/Ideas.md");
+        // unlinked mentions: Plain.md says "ideas" without linking, Home.md links so it's excluded
+        assert_eq!(
+            one("SELECT n.path FROM fts JOIN notes n ON n.id = fts.rowid WHERE fts MATCH 'body : \"Ideas\"'
+                 AND n.path <> 'sub/Ideas.md' AND n.path NOT IN (SELECT src FROM links WHERE dst = 'ideas')"),
+            "Plain.md"
+        );
 
         fs::remove_file(dir.join("Home.md")).unwrap();
-        assert_eq!(index_all(&dir, &db_path).unwrap(), (1, 0));
+        index_all(&dir, &db_path, &scan(&dir).0).unwrap();
         let n: i64 = c.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "deleted notes drop their links");
+        assert_eq!(find_file(&dir, "Ideas.md"), Some(dir.join("sub/Ideas.md")));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

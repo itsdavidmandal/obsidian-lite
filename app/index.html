@@ -6,16 +6,63 @@
   </head>
   <body>
     <aside id="side">
-      <button id="pick">Open vault…</button>
-      <input id="q" type="search" placeholder="Search notes" />
+      <div class="row">
+        <button id="pick" title="Open a folder of notes">Open vault…</button>
+        <button id="new" title="New note (Ctrl+N)" aria-label="New note">+</button>
+        <button id="graph-btn" title="Graph (Ctrl+G)" aria-label="Graph view">◉</button>
+        <button id="settings-btn" title="Settings (Ctrl+,)" aria-label="Settings">⚙</button>
+      </div>
+      <input id="q" type="search" placeholder="Search notes, or #tag" aria-label="Search" />
       <nav id="list"></nav>
-      <small id="status">No vault open</small>
+      <small id="status" role="status">No vault open</small>
     </aside>
-    <main id="editor"></main>
+
+    <main>
+      <header id="bar" hidden>
+        <input id="title" aria-label="Note name (edit to rename or move)" spellcheck="false" />
+        <button id="mode" title="Reading / editing (Ctrl+E)">Read</button>
+        <button id="del" title="Move to .trash">Delete</button>
+      </header>
+      <div id="editor"></div>
+      <article id="preview" hidden></article>
+    </main>
+
     <aside id="links">
       <h4>Backlinks</h4>
       <ul id="back"></ul>
+      <details id="unlinked">
+        <summary>Unlinked mentions</summary>
+        <ul></ul>
+      </details>
     </aside>
+
+    <dialog id="switcher" aria-label="Quick switcher">
+      <input placeholder="Find or create a note…" aria-label="Note name" />
+      <ul></ul>
+      <small>↑↓ to choose · Enter to open · Shift+Enter to create · Esc to close</small>
+    </dialog>
+
+    <dialog id="graph" aria-label="Graph view">
+      <canvas></canvas>
+      <small>Scroll to zoom · drag to pan · click a note to open it · Esc to close</small>
+    </dialog>
+
+    <dialog id="settings" aria-label="Settings">
+      <form method="dialog">
+        <h3>Settings</h3>
+        <label>Theme
+          <select name="theme">
+            <option value="">Follow system</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+        <label>Font size <input name="fontSize" type="number" min="10" max="28" /></label>
+        <label>Editor width (px) <input name="width" type="number" min="400" max="2000" step="20" /></label>
+        <button>Done</button>
+      </form>
+    </dialog>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

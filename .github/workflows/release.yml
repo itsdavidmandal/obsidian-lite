@@ -1,0 +1,46 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching "version" in app/src-tauri/tauri.conf.json) to publish
+# a GitHub release with Linux installers (.deb and .AppImage).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # oldest supported Ubuntu, so the AppImage runs on older distros too
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System libraries for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci
+        working-directory: app
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_name }}
+          releaseName: Obsidian Lite ${{ github.ref_name }}
+          releaseBody: "Linux builds: install the .deb (`sudo apt install ./file.deb`) or make the .AppImage executable and run it. See the README for details."
+          releaseDraft: false

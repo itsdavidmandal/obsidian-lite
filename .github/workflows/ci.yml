@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System libraries for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Frontend (type check + build)
+        working-directory: app
+        run: npm ci && npm run build
+
+      - name: Rust tests
+        working-directory: app/src-tauri
+        run: cargo test
+
+      - name: Build the app
+        working-directory: app
+        run: npx tauri build --debug --no-bundle
+
+      # Smoke test: start the app on the demo vault in a virtual screen, check it's still
+      # running after a few seconds, and keep a screenshot.
+      - name: Launch + screenshot
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1200x780x24" bash -c '
+            app/src-tauri/target/debug/obsidian-lite "$PWD/docs/demo-vault" "Welcome.md" &
+            pid=$!
+            sleep 15
+            kill -0 $pid || { echo "app exited early"; exit 1; }
+            import -window root screenshot.png
+            kill $pid'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: screenshot.png
