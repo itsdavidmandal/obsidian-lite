@@ -200,7 +200,7 @@ title.addEventListener("change", async () => {
     current = to;
     localStorage.lastNote = to;
     title.value = nameOf(to);
-    showTree();
+    refreshList();
     showBacklinks();
     status(rewritten.length ? `Renamed · links updated in ${rewritten.length} note(s)` : "Renamed");
   } catch (e) {
@@ -228,7 +228,7 @@ del.addEventListener("click", async () => {
     await invoke("delete_note", { path });
     files = files.filter((p) => p !== path);
     closeNote();
-    showTree();
+    refreshList();
     status(`Moved ${stemOf(path)} to .trash`);
   } catch (e) {
     status(String(e));
@@ -350,16 +350,20 @@ function markActive() {
   if (current) document.querySelector(`#list a[data-path="${CSS.escape(current)}"]`)?.classList.add("active");
 }
 
+/// Redraw the sidebar list: search results if there's a query, otherwise the file tree.
+async function refreshList() {
+  const q = $<HTMLInputElement>("#q").value.trim();
+  if (!q) return showTree();
+  const hits = await invoke<Hit[]>("search", { q }).catch(() => []);
+  $("#list").replaceChildren(...hits.map(hitLink));
+  markActive();
+  status(hits.length ? `${hits.length} match${hits.length > 1 ? "es" : ""}` : "No matches");
+}
+
 let searchTimer = 0;
-$("#q").addEventListener("input", (e) => {
+$("#q").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  const q = (e.target as HTMLInputElement).value.trim();
-  searchTimer = window.setTimeout(async () => {
-    if (!q) return showTree();
-    const hits = await invoke<Hit[]>("search", { q }).catch(() => []);
-    $("#list").replaceChildren(...hits.map(hitLink));
-    status(hits.length ? `${hits.length} match${hits.length > 1 ? "es" : ""}` : "No matches");
-  }, 150);
+  searchTimer = window.setTimeout(refreshList, 150);
 });
 
 document.addEventListener("click", (e) => {
@@ -552,7 +556,7 @@ async function openVault(root: string) {
   localStorage.vault = vaultRoot;
   openFolders.clear();
   closeNote();
-  showTree();
+  refreshList();
   status(`${files.length} notes · indexing…`);
   const early = lastIndexed as Indexed | null; // set by the listener while we awaited
   if (early?.root === vaultRoot) applyIndexed(early); // indexing beat us here
@@ -564,7 +568,7 @@ async function openVault(root: string) {
 async function applyIndexed({ files: fresh, changed }: Indexed) {
   const listChanged = fresh.join("\n") !== files.join("\n");
   files = fresh;
-  if (listChanged) showTree();
+  if (listChanged) refreshList();
   status(`${files.length} notes` + (changed.length ? ` · ${changed.length} re-indexed` : ""));
   if (current && !files.includes(current)) return closeNote(), status("The open note was moved or deleted outside the app");
   if (current && changed.includes(current) && !pending) {
