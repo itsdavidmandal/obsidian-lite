@@ -21,8 +21,18 @@ export function showGraph(dlg: HTMLDialogElement, g: GraphData, current: string 
     x[i] = r * Math.cos(t);
     y[i] = r * Math.sin(t);
   }
-  let scale = Math.min(cv.width, cv.height) / (30 * Math.sqrt(n) + 60);
-  let ox = cv.width / 2, oy = cv.height / 2;
+  let scale = 1, ox = cv.width / 2, oy = cv.height / 2;
+  let userMoved = false; // until the user zooms or pans, keep the whole graph in view
+
+  function fit() {
+    if (!n) return;
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < n; i++) (x0 = Math.min(x0, x[i])), (x1 = Math.max(x1, x[i])), (y0 = Math.min(y0, y[i])), (y1 = Math.max(y1, y[i]));
+    const pad = 60 * dpr;
+    scale = Math.min((cv.width - 2 * pad) / Math.max(x1 - x0, 1), (cv.height - 2 * pad) / Math.max(y1 - y0, 1), 3 * dpr);
+    ox = cv.width / 2 - ((x0 + x1) / 2) * scale;
+    oy = cv.height / 2 - ((y0 + y1) / 2) * scale;
+  }
   const radius = (i: number) => 3 + Math.sqrt(deg[i]);
 
   // ponytail: O(n²) repulsion, smooth to ~2k notes; use a Barnes–Hut quadtree beyond that
@@ -56,14 +66,14 @@ export function showGraph(dlg: HTMLDialogElement, g: GraphData, current: string 
     ctx.stroke();
     ctx.globalAlpha = 1;
     const labels = scale > 1.1 || n < 80;
-    ctx.font = `${12 / scale}px system-ui, sans-serif`;
+    ctx.font = `${(12 * dpr) / scale}px system-ui, sans-serif`;
     for (let i = 0; i < n; i++) {
       const isCurrent = g.nodes[i] === current;
       ctx.fillStyle = isCurrent ? accent : fg;
       ctx.beginPath();
       ctx.arc(x[i], y[i], radius(i), 0, Math.PI * 2);
       ctx.fill();
-      if (labels || isCurrent) ctx.fillText(names[i], x[i] + radius(i) + 2, y[i] + 4 / scale);
+      if (labels || isCurrent) ctx.fillText(names[i], x[i] + radius(i) + 2, y[i] + (4 * dpr) / scale);
     }
   }
 
@@ -71,6 +81,7 @@ export function showGraph(dlg: HTMLDialogElement, g: GraphData, current: string 
   const loop = () => {
     if (!dlg.open) return;
     tick();
+    if (!userMoved) fit();
     draw();
     if (++frames < 300) requestAnimationFrame(loop);
   };
@@ -80,6 +91,7 @@ export function showGraph(dlg: HTMLDialogElement, g: GraphData, current: string 
   const at = (e: MouseEvent) => [e.offsetX * dpr, e.offsetY * dpr];
   cv.onwheel = (e) => {
     e.preventDefault();
+    userMoved = true;
     const [mx, my] = at(e), k = Math.exp(-e.deltaY * 0.0015);
     ox = mx - (mx - ox) * k;
     oy = my - (my - oy) * k;
@@ -93,6 +105,7 @@ export function showGraph(dlg: HTMLDialogElement, g: GraphData, current: string 
     ox += (e.clientX - drag.x) * dpr;
     oy += (e.clientY - drag.y) * dpr;
     drag.moved ||= Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 2;
+    userMoved = true;
     drag.x = e.clientX;
     drag.y = e.clientY;
     draw();
