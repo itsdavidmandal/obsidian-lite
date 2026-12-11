@@ -15,7 +15,7 @@ jobs:
       - name: System libraries for Tauri
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick x11-utils libgl1-mesa-dri gdb
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick dbus
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -50,17 +50,14 @@ jobs:
         run: |
           # Ubuntu 24.04 runners block unprivileged user namespaces, which WebKit's sandbox needs
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          xvfb-run -a -s "-screen 0 1200x780x24" bash -c '
+          # dbus-run-session: without a session bus GTK stalls ~25 s at startup waiting for one
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1200x780x24" bash -c '
             app/src-tauri/target/debug/obsidian-lite "$PWD/docs/demo-vault" "Welcome.md" > app.log 2>&1 &
             pid=$!
             sleep 20
-            xwininfo -root -tree | head -20
-            ps aux | grep -i -E "webkit|obsidian" | grep -v grep
-            sudo gdb -p $pid -batch -ex "thread apply all bt 25" 2>/dev/null | grep -E "^Thread|^#" | head -120
             kill -0 $pid || { echo "app exited early"; cat app.log; exit 1; }
             import -window root screenshot.png
-            kill $pid
-            cat app.log'
+            kill $pid'
 
       - uses: actions/upload-artifact@v5
         with:
