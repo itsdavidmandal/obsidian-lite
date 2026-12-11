@@ -1,0 +1,14 @@
+# Obsidian's own (proprietary) app files, kept locally for reference only. Never publish.
+/obsidian/
+/loader/
+/asar/
+
+# Local only: conversation log and Claude Code hook
+/progress.md
+/.claude/
+
+# Build output and dependencies
+node_modules/
+/app/dist/
+/app/src-tauri/target/
+/app/src-tauri/gen/
