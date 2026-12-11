@@ -15,7 +15,7 @@ jobs:
       - name: System libraries for Tauri
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick x11-utils libgl1-mesa-dri
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick x11-utils libgl1-mesa-dri gdb
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -56,6 +56,7 @@ jobs:
             sleep 20
             xwininfo -root -tree | head -20
             ps aux | grep -i -E "webkit|obsidian" | grep -v grep
+            sudo gdb -p $pid -batch -ex "thread apply all bt 25" 2>/dev/null | grep -E "^Thread|^#" | head -120
             kill -0 $pid || { echo "app exited early"; cat app.log; exit 1; }
             import -window root screenshot.png
             kill $pid
