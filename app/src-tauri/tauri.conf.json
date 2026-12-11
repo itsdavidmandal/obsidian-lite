@@ -3,6 +3,7 @@
   "productName": "Obsidian Lite",
   "version": "0.1.0",
   "identifier": "dev.obsidianlite.app",
+  "mainBinaryName": "obsidian-lite",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

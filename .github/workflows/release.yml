@@ -14,7 +14,7 @@ jobs:
     # oldest supported Ubuntu, so the AppImage runs on older distros too
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: System libraries for Tauri
         run: |
@@ -26,7 +26,7 @@ jobs:
         with:
           workspaces: app/src-tauri
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
