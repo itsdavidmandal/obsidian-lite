@@ -15,7 +15,7 @@ jobs:
       - name: System libraries for Tauri
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick dbus
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb imagemagick dbus xdotool
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -41,7 +41,7 @@ jobs:
         run: npx tauri build --debug --no-bundle
 
       # Smoke test: start the app on the demo vault in a virtual screen, check it's still
-      # running after a few seconds, and keep a screenshot.
+      # running, then screenshot the editor, reading mode and the graph.
       - name: Launch + screenshot
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
@@ -57,9 +57,13 @@ jobs:
             sleep 20
             kill -0 $pid || { echo "app exited early"; cat app.log; exit 1; }
             import -window root screenshot.png
+            xdotool windowfocus --sync "$(xdotool search --name "^Obsidian Lite$" | head -1)"
+            xdotool key ctrl+e && sleep 3 && import -window root reading.png
+            xdotool key ctrl+e ctrl+g && sleep 6 && import -window root graph.png
+            kill -0 $pid || { echo "app crashed"; cat app.log; exit 1; }
             kill $pid'
 
       - uses: actions/upload-artifact@v5
         with:
-          name: screenshot
-          path: screenshot.png
+          name: screenshots
+          path: "*.png"
