@@ -48,11 +48,14 @@ jobs:
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
+          # Ubuntu 24.04 runners block unprivileged user namespaces, which WebKit's sandbox needs
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           xvfb-run -a -s "-screen 0 1200x780x24" bash -c '
             app/src-tauri/target/debug/obsidian-lite "$PWD/docs/demo-vault" "Welcome.md" > app.log 2>&1 &
             pid=$!
             sleep 20
             xwininfo -root -tree | head -20
+            ps aux | grep -i -E "webkit|obsidian" | grep -v grep
             kill -0 $pid || { echo "app exited early"; cat app.log; exit 1; }
             import -window root screenshot.png
             kill $pid
