@@ -41,7 +41,7 @@ jobs:
         run: npx tauri build --debug --no-bundle
 
       # Smoke test: start the app on the demo vault in a virtual screen, check it's still
-      # running, then screenshot the editor, reading mode and the graph.
+      # running, screenshot the editor, reading mode and graph, then drive a few real actions.
       - name: Launch + screenshot
         env:
           WEBKIT_DISABLE_DMABUF_RENDERER: "1"
@@ -60,10 +60,29 @@ jobs:
             xdotool windowfocus --sync "$(xdotool search --name "^Obsidian Lite$" | head -1)"
             xdotool key ctrl+e && sleep 3 && import -window root reading.png
             xdotool key ctrl+e ctrl+g && sleep 6 && import -window root graph.png
-            kill -0 $pid || { echo "app crashed"; cat app.log; exit 1; }
+            xdotool key Escape && sleep 1
+            v=docs/demo-vault
+            fail() { echo "FAIL: $1"; cat app.log; exit 1; }
+            # quick switcher -> open Ideas
+            xdotool key ctrl+o && sleep 1 && xdotool type --delay 60 ide && sleep 1 && import -window root switcher.png
+            xdotool key Return && sleep 2
+            # rename Ideas -> "Ideas 2": links to it in other notes must follow
+            xdotool mousemove 500 23 click 1 && xdotool key ctrl+a && xdotool type --delay 40 "Ideas 2" && xdotool key Return && sleep 2
+            test -f "$v/Ideas 2.md" || fail "rename"
+            grep -q "\[\[Ideas 2\]\]" $v/Welcome.md || fail "links not updated on rename"
+            # a note written by another program shows up (watcher), and tag search finds it
+            printf "# Outside\nAdded by another app. #idea\n" > $v/Outside.md && sleep 3
+            xdotool mousemove 128 60 click 1 && xdotool type --delay 60 "#idea" && sleep 2 && import -window root search.png
+            # open it and delete it (two clicks): it must land in .trash
+            xdotool key ctrl+o && sleep 1 && xdotool type --delay 60 outside && xdotool key Return && sleep 2
+            xdotool mousemove 915 23 click 1 && sleep 0.5 && xdotool click 1 && sleep 2
+            test -f $v/.trash/Outside.md || fail "delete to .trash"
+            import -window root final.png
+            kill -0 $pid || fail "app crashed"
             kill $pid'
 
       - uses: actions/upload-artifact@v5
+        if: always()
         with:
           name: screenshots
           path: "*.png"
