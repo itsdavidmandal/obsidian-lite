@@ -63,6 +63,32 @@ npm run tauri build                    # build installers into src-tauri/target/
 
 Your notes are only ever plain `.md` files in your vault folder. Everything else is a **search index**: a SQLite database the app can throw away and rebuild at any time.
 
+```mermaid
+flowchart LR
+    subgraph Vault["Your vault folder"]
+        MD["Notes<br/>(.md files)"]
+        TR[".trash/"]
+    end
+    subgraph App["Obsidian Lite"]
+        UI["Window<br/>editor, file tree, search, graph<br/>(TypeScript)"]
+        BE["Backend<br/>(Rust)"]
+        W["Folder watcher"]
+        IDX["Background indexer"]
+    end
+    DB[("Index<br/>index-….db<br/>(SQLite)")]
+
+    UI -- "open, save, rename, delete" --> BE
+    UI -- "search, backlinks, tags, graph" --> BE
+    BE -- "read / write files" --> MD
+    BE -- "delete = move here" --> TR
+    BE -- "update that note's rows,<br/>one query per lookup" --> DB
+    MD -- "changed by other apps" --> W
+    W -- "after 300 ms of quiet" --> IDX
+    IDX -- "re-read changed files only" --> MD
+    IDX -- "write rows" --> DB
+    IDX -. "indexed: new file list" .-> UI
+```
+
 | What | Where |
 |---|---|
 | Notes | Your vault folder. The app only writes the notes themselves, plus a `.trash` folder when you delete one. |
@@ -77,6 +103,31 @@ Your notes are only ever plain `.md` files in your vault folder. Everything else
 | `links` | `[[link]]` in a note | `src` (path of the linking note), `dst` (linked name, lower-case) | Backlinks, the graph, updating links on rename |
 | `tags` | tag on a note | `src` (path), `tag` (lower-case) | `#tag` search |
 | `fts` | note | `title`, `body`, with `rowid` = `notes.id` | Full-text search and unlinked mentions (SQLite FTS5) |
+
+```mermaid
+erDiagram
+    notes ||--|| fts : "rowid = id"
+    notes ||--o{ links : "src = path"
+    notes ||--o{ tags : "src = path"
+    notes {
+        int id PK
+        text path UK "vault-relative, e.g. Projects/Plan.md"
+        int mtime "last modified, ms"
+        int size "bytes"
+    }
+    links {
+        text src "path of the linking note"
+        text dst "linked name, lower-case"
+    }
+    tags {
+        text src "path of the note"
+        text tag "lower-case, e.g. project/x"
+    }
+    fts {
+        text title "file name"
+        text body "full text, FTS5"
+    }
+```
 
 `links.dst` stores the linked **name**, not a path: `[[Projects/Plan#Goals|my plan]]` is stored as `plan`, because Obsidian links by file name. `links` and `tags` have indexes on both columns, so lookups stay fast in big vaults.
 

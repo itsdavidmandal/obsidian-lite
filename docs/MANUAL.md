@@ -104,6 +104,36 @@ Opening a link to a note that doesn't exist creates it.
 
 The index can always be rebuilt: close the app and delete the `index-….db` file.
 
+### The index (database)
+
+Your notes are never stored *in* the database. The database is a fast lookup table built from your notes, a bit like the index at the back of a book. If it's lost, nothing is lost: the app rebuilds it from the `.md` files.
+
+For every note it keeps:
+
+| It remembers | So that |
+|---|---|
+| The note's path, last-changed time and size | On the next start, only notes that changed get read again |
+| The note's name and text | Search is instant, and unlinked mentions can be found |
+| Every `[[link]]` in the note | Backlinks, the graph, and renames can update links |
+| Every `#tag` in the note | `#tag` search works |
+
+**When it updates:**
+
+- **You save a note:** only that note's entries are updated.
+- **You rename or move a note:** its entries move with it, and notes that linked to it get their `[[links]]` rewritten.
+- **You delete a note:** its entries are removed. The file itself goes to `.trash`.
+- **Another app changes your notes** (a different editor, git pull, sync): the app notices within about a third of a second and re-reads only the files that changed.
+- **You open a vault:** the note list shows immediately, and the index catches up in the background.
+- **A new app version changes the index layout:** the old index is thrown away and rebuilt automatically.
+
+**Good to know:**
+
+- The index lives on your computer only. It's outside your vault, so sync tools and git never see it.
+- Each vault gets its own index file.
+- If search or backlinks ever look wrong, close the app and delete that vault's `index-….db`. The next start rebuilds it.
+
+Technical details, including the table layout and a diagram, are in the README under [How it stores data](../README.md#how-it-stores-data).
+
 ## What it skips
 
 Folders starting with a dot (`.git`, `.obsidian`, `.trash`) and `node_modules` are never shown, indexed or watched.
