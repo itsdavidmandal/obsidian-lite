@@ -23,6 +23,7 @@ A small, fast markdown notes app that works on a folder of `.md` files (a "vault
 - Full-text search, `#tag` search (inline and frontmatter tags)
 - Backlinks and unlinked mentions
 - Quick switcher, graph view, new / rename / move / delete (to `.trash`)
+- Right-click a folder to create a note or folder inside it
 - Picks up changes made by other apps, git or sync
 - Light / dark theme, font size, editor width
 

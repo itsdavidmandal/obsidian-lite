@@ -81,6 +81,14 @@ jobs:
             printf "# Video\n![clip](https://youtu.be/jNQXAC9IVRw)\n" > $v/Video.md && sleep 3
             xdotool key ctrl+o && sleep 1 && xdotool type --delay 60 video && xdotool key Return && sleep 2
             xdotool key ctrl+e && sleep 10 && import -window root video.png && xdotool key ctrl+e
+            # right-click a folder -> New folder, then right-click that -> New note, and name it
+            xdotool mousemove 128 60 click 1 && xdotool key ctrl+a BackSpace && sleep 1 && import -window root tree.png
+            xdotool mousemove 40 91 click 3 && sleep 1 && import -window root menu.png && xdotool key Down Down Return && sleep 1
+            xdotool type --delay 60 Plans && xdotool key Return && sleep 2
+            test -d $v/Daily/Plans || fail "new folder"
+            xdotool mousemove 60 111 click 3 && sleep 1 && xdotool key Down Return && sleep 2
+            xdotool type --delay 60 Trip && xdotool key Return && sleep 2 && import -window root folders.png
+            test -f $v/Daily/Plans/Trip.md || fail "new note in folder"
             import -window root final.png
             kill -0 $pid || fail "app crashed"
             kill $pid'

@@ -49,6 +49,7 @@ On macOS use `Cmd` instead of `Ctrl`.
 - **Open:** click a note in the file tree, a search result, a backlink, or use `Ctrl+O`.
 - **Write:** just type. The note saves itself a moment after you stop. There's no save button.
 - **New:** `+` or `Ctrl+N` creates "Untitled" and selects its name so you can type a real one.
+- **New note or folder inside a folder:** right-click the folder in the file tree and pick **New note** or **New folder**. Right-clicking a note uses that note's folder, and right-clicking empty space uses the vault's top level. Empty folders stay in the tree until you add notes.
 - **Rename or move:** edit the name at the top and press `Enter`. Use a path to move it, for example `Projects/Plan`. If the name changed, `[[links]]` to the note in other notes are updated too.
 - **Delete:** click **Delete**, then **Really delete?** within 3 seconds. The note moves to the vault's `.trash` folder, so you can get it back with your file manager.
 - **Changes from other apps** (another editor, git pull, sync) show up by themselves. If the open note changes on disk and you have no unsaved typing, it reloads.

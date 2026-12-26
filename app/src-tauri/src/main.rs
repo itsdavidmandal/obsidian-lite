@@ -43,12 +43,14 @@ struct Hit {
 struct Opened {
     root: String,
     files: Vec<String>,
+    empty_dirs: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
 struct Indexed {
     root: String,
     files: Vec<String>,
+    empty_dirs: Vec<String>,
     changed: Vec<String>,
 }
 
@@ -67,30 +69,40 @@ fn err(e: impl ToString) -> String {
 
 type Files = Vec<(String, i64, i64)>; // (relative path, mtime ms, size)
 
-/// Every .md file and every folder in the vault. Skips dot-folders (.git, .obsidian,
-/// .trash) and node_modules; doesn't follow symlinked folders.
-fn scan(root: &Path) -> (Files, HashSet<PathBuf>) {
-    fn walk(root: &Path, dir: &Path, files: &mut Files, dirs: &mut HashSet<PathBuf>) {
+/// Every .md file, every folder (to watch) and the empty folders (shown in the tree, so a new
+/// folder appears before it has notes). Skips dot-folders (.git, .obsidian, .trash) and
+/// node_modules; doesn't follow symlinked folders.
+fn scan(root: &Path) -> (Files, HashSet<PathBuf>, Vec<String>) {
+    fn walk(root: &Path, dir: &Path, files: &mut Files, dirs: &mut HashSet<PathBuf>, empty: &mut Vec<String>) {
         dirs.insert(dir.to_path_buf());
         let Ok(entries) = fs::read_dir(dir) else { return };
+        let rel = |p: &Path| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+        let mut is_empty = true;
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 if !skip_dir(&name) {
-                    walk(root, &e.path(), files, dirs);
+                    is_empty = false;
+                    walk(root, &e.path(), files, dirs, empty);
                 }
-            } else if name.ends_with(".md") {
-                let Ok(m) = e.metadata() else { continue };
-                let rel = e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
-                files.push((rel, mtime(&m), m.len() as i64));
+            } else if !name.starts_with('.') {
+                is_empty = false;
+                if name.ends_with(".md") {
+                    let Ok(m) = e.metadata() else { continue };
+                    files.push((rel(&e.path()), mtime(&m), m.len() as i64));
+                }
             }
         }
+        if is_empty && dir != root {
+            empty.push(rel(dir));
+        }
     }
-    let (mut files, mut dirs) = (vec![], HashSet::new());
-    walk(root, root, &mut files, &mut dirs);
+    let (mut files, mut dirs, mut empty) = (vec![], HashSet::new(), vec![]);
+    walk(root, root, &mut files, &mut dirs, &mut empty);
     files.sort();
-    (files, dirs)
+    empty.sort();
+    (files, dirs, empty)
 }
 
 fn skip_dir(name: &str) -> bool {
@@ -129,6 +141,15 @@ fn resolve(root: &Path, rel: &str) -> Res<PathBuf> {
     let p = Path::new(rel);
     if !rel.ends_with(".md") || p.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(format!("Not a note path: {rel}"));
+    }
+    Ok(root.join(p))
+}
+
+/// A folder path inside the vault: plain names only, and not one the tree hides (dot-folders...).
+fn resolve_dir(root: &Path, rel: &str) -> Res<PathBuf> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty() || !p.components().all(|c| matches!(c, Component::Normal(n) if !skip_dir(&n.to_string_lossy()))) {
+        return Err(format!("Not a folder name: {rel}"));
     }
     Ok(root.join(p))
 }
@@ -340,7 +361,7 @@ fn watch_vault(app: AppHandle, root: PathBuf, db_path: PathBuf, send: mpsc::Send
     .ok();
     let mut watched = HashSet::new();
     loop {
-        let (files, dirs) = scan(&root);
+        let (files, dirs, empty_dirs) = scan(&root);
         if let Some(w) = watcher.as_mut() {
             for d in dirs.difference(&watched) {
                 let _ = w.watch(d, RecursiveMode::NonRecursive);
@@ -353,7 +374,7 @@ fn watch_vault(app: AppHandle, root: PathBuf, db_path: PathBuf, send: mpsc::Send
         match index_all(&root, &db_path, &files) {
             Ok(changed) => {
                 let files = files.into_iter().map(|f| f.0).collect();
-                let _ = app.emit("indexed", Indexed { root: root.to_string_lossy().into_owned(), files, changed });
+                let _ = app.emit("indexed", Indexed { root: root.to_string_lossy().into_owned(), files, empty_dirs, changed });
             }
             Err(e) => eprintln!("indexing failed: {e}"),
         }
@@ -521,8 +542,8 @@ fn open_vault(app: AppHandle, state: State<Vault>, root: String) -> Res<Opened> 
     if let Some(old) = old {
         let _ = old.watcher.send(Msg::Stop);
     }
-    let files = scan(&root).0.into_iter().map(|f| f.0).collect();
-    let opened = Opened { root: root.to_string_lossy().into_owned(), files };
+    let (files, _, empty_dirs) = scan(&root);
+    let opened = Opened { root: root.to_string_lossy().into_owned(), files: files.into_iter().map(|f| f.0).collect(), empty_dirs };
     thread::spawn(move || watch_vault(app, root, db_path, send, recv));
     Ok(opened)
 }
@@ -552,6 +573,13 @@ fn create_note(state: State<Vault>, path: String) -> Res<()> {
     fs::OpenOptions::new().write(true).create_new(true).open(&full).map_err(|e| format!("{path}: {e}"))?;
     let (m, s) = file_mtime(&full)?;
     index_note(&db(&db_path).map_err(err)?, &path, m, s, "").map_err(err)
+}
+
+/// Create a folder (and any missing parents) in the vault.
+#[tauri::command]
+fn create_folder(state: State<Vault>, path: String) -> Res<()> {
+    let (root, _) = vault(&state)?;
+    fs::create_dir_all(resolve_dir(&root, &path)?).map_err(err)
 }
 
 /// Rename or move a note. If its name changed, [[links]] to it in other notes are updated too
@@ -726,6 +754,7 @@ fn main() {
             read_note,
             write_note,
             create_note,
+            create_folder,
             rename_note,
             delete_note,
             search,
@@ -769,6 +798,10 @@ mod tests {
         assert!(resolve(root, "../x.md").is_err());
         assert!(resolve(root, "/etc/x.md").is_err());
         assert!(resolve(root, "a/b.txt").is_err());
+        assert_eq!(resolve_dir(root, "a/b").unwrap(), Path::new("/vault/a/b"));
+        for bad in ["", "../x", "/etc", "a/.git", "node_modules"] {
+            assert!(resolve_dir(root, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -807,9 +840,13 @@ mod tests {
         fs::write(dir.join("sub/Ideas.md"), "A rocket idea, linked from nowhere else.").unwrap();
         fs::write(dir.join("Plain.md"), "These ideas are not linked.").unwrap();
         fs::write(dir.join(".git/skip.md"), "[[Ideas]]").unwrap();
+        fs::create_dir_all(dir.join("new/inner")).unwrap();
+        fs::create_dir_all(dir.join("hidden-only")).unwrap();
+        fs::write(dir.join("hidden-only/.DS_Store"), "").unwrap();
         let db_path = dir.join("index.db");
 
-        let files = scan(&dir).0;
+        let (files, _, empty) = scan(&dir);
+        assert_eq!(empty, ["hidden-only", "new/inner"], "only folders with nothing visible in them");
         assert_eq!(files.len(), 3, ".git is skipped");
         assert_eq!(index_all(&dir, &db_path, &files).unwrap().len(), 3);
         assert!(index_all(&dir, &db_path, &files).unwrap().is_empty(), "unchanged files are not re-read");
