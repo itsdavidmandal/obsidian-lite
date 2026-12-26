@@ -64,6 +64,7 @@ Write `[[Note name]]` to link to another note. Links match by file name anywhere
 | `[[Plan\|the plan]]` | `Plan.md`, shown as "the plan" in reading mode |
 | `[[Plan#Goals]]` | `Plan.md` |
 | `![[photo.png]]` | shows the image in reading mode |
+| `![](https://youtu.be/…)` | shows a YouTube player in reading mode |
 
 Opening a link to a note that doesn't exist creates it.
 

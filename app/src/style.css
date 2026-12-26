@@ -59,6 +59,7 @@ main { display: flex; flex-direction: column; overflow: hidden; }
 #preview > * { max-width: var(--width); margin-left: auto; margin-right: auto; }
 #preview a { color: var(--accent); cursor: pointer; }
 #preview img { max-width: 100%; }
+#preview iframe.video { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 6px; }
 #preview pre, #preview code { background: var(--bg2); border-radius: 4px; }
 #preview pre { padding: 10px; overflow: auto; }
 #preview code { padding: 1px 4px; }

@@ -373,6 +373,19 @@ fn watch_vault(app: AppHandle, root: PathBuf, db_path: PathBuf, send: mpsc::Send
 
 // ---------- markdown preview ----------
 
+/// The video id of a YouTube link (watch, youtu.be, shorts, embed), if it is one.
+fn youtube_id(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let rest = rest.strip_prefix("www.").or_else(|| rest.strip_prefix("m.")).unwrap_or(rest);
+    let id = match ["youtu.be/", "youtube.com/shorts/", "youtube.com/embed/"].iter().find_map(|p| rest.strip_prefix(p)) {
+        Some(id) => id,
+        None => rest.strip_prefix("youtube.com/watch?")?.split('&').find_map(|kv| kv.strip_prefix("v="))?,
+    };
+    let id = id.split(['?', '&', '#', '/']).next()?;
+    // only id characters, so it is safe to put in the HTML as is
+    (!id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
+}
+
 /// Markdown to HTML for reading mode. Raw HTML in notes is shown as text, never run, and links
 /// are rewritten so the UI can route them: `wiki:Note` (open note), `embed:/abs/path` (vault image),
 /// http(s)/mailto (system browser). Other schemes become "#".
@@ -404,7 +417,7 @@ fn render(root: &Path, text: &str) -> String {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_WIKILINKS
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let (mut in_meta, mut note_embed) = (false, false);
+    let (mut in_meta, mut note_embed, mut video) = (false, false, false);
     let events = Parser::new_ext(text, opts).filter_map(|ev| {
         Some(match ev {
             Event::Start(Tag::MetadataBlock(_)) => {
@@ -420,6 +433,17 @@ fn render(root: &Path, text: &str) -> String {
             Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
                 Event::Start(Tag::Link { dest_url: link(link_type, dest_url).into(), link_type, title, id })
             }
+            // ![](youtube link) -> a player; the alt text inside it is dropped
+            Event::Start(Tag::Image { ref dest_url, .. }) if youtube_id(dest_url).is_some() => {
+                video = true;
+                let id = youtube_id(dest_url).unwrap();
+                Event::InlineHtml(format!(r#"<iframe class="video" src="https://www.youtube-nocookie.com/embed/{id}" title="YouTube video" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>"#).into())
+            }
+            Event::End(TagEnd::Image) if video => {
+                video = false;
+                return None;
+            }
+            _ if video => return None,
             // ![[pic.png]] / ![](pic.png) -> the vault file; ![[Other note]] -> a link to it
             Event::Start(Tag::Image { link_type, dest_url, title, id }) => match image(dest_url.clone()) {
                 Some(src) => Event::Start(Tag::Image { link_type, dest_url: src.into(), title, id }),
@@ -755,6 +779,19 @@ mod tests {
         assert!(!html.contains("<script>"), "{html}");
         assert!(html.contains(r#"<a href="wiki:Other">"#), "{html}");
         assert!(!render(&root, "---\nsecret: 1\n---\nbody").contains("secret"));
+    }
+
+    #[test]
+    fn youtube_embeds() {
+        for url in ["https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5", "https://youtu.be/jNQXAC9IVRw?si=x", "https://youtube.com/shorts/jNQXAC9IVRw"] {
+            assert_eq!(youtube_id(url), Some("jNQXAC9IVRw"), "{url}");
+        }
+        assert_eq!(youtube_id("https://youtu.be/a\"onload=x"), None);
+        assert_eq!(youtube_id("https://example.com/watch?v=abc"), None);
+        let html = render(&std::env::temp_dir(), "![clip](https://youtu.be/jNQXAC9IVRw) [link](https://youtu.be/jNQXAC9IVRw)");
+        assert!(html.contains(r#"<iframe class="video" src="https://www.youtube-nocookie.com/embed/jNQXAC9IVRw""#), "{html}");
+        assert!(!html.contains("clip"), "alt text dropped: {html}");
+        assert!(html.contains(r#"<a href="https://youtu.be/jNQXAC9IVRw">link</a>"#), "plain links stay links: {html}");
     }
 
     #[test]

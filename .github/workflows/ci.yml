@@ -77,6 +77,10 @@ jobs:
             xdotool key ctrl+o && sleep 1 && xdotool type --delay 60 outside && xdotool key Return && sleep 2
             xdotool mousemove 915 23 click 1 && sleep 0.5 && xdotool click 1 && sleep 2
             test -f $v/.trash/Outside.md || fail "delete to .trash"
+            # a YouTube embed shows a player in reading mode
+            printf "# Video\n![clip](https://youtu.be/jNQXAC9IVRw)\n" > $v/Video.md && sleep 3
+            xdotool key ctrl+o && sleep 1 && xdotool type --delay 60 video && xdotool key Return && sleep 2
+            xdotool key ctrl+e && sleep 10 && import -window root video.png && xdotool key ctrl+e
             import -window root final.png
             kill -0 $pid || fail "app crashed"
             kill $pid'
