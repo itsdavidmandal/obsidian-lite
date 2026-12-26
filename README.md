@@ -19,7 +19,7 @@ A small, fast markdown notes app that works on a folder of `.md` files (a "vault
 
 - Markdown editor ([CodeMirror 6](https://codemirror.net)) with autosave
 - `[[Wiki links]]`: Ctrl+click to open, missing notes are created, renames update links
-- Reading mode with tables, task lists, footnotes, `![[image]]` embeds and YouTube videos (`![](youtube link)`)
+- Reading mode with tables, task lists, footnotes, `![[image]]` embeds and YouTube thumbnails (`![](youtube link)`, opens in the browser)
 - Full-text search, `#tag` search (inline and frontmatter tags)
 - Backlinks and unlinked mentions
 - Quick switcher, graph view, new / rename / move / delete (to `.trash`)

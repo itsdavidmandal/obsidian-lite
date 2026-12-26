@@ -59,7 +59,9 @@ main { display: flex; flex-direction: column; overflow: hidden; }
 #preview > * { max-width: var(--width); margin-left: auto; margin-right: auto; }
 #preview a { color: var(--accent); cursor: pointer; }
 #preview img { max-width: 100%; }
-#preview iframe.video { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: 6px; }
+#preview a.video { position: relative; display: block; }
+#preview a.video img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; }
+#preview a.video::after { content: "▶"; position: absolute; inset: 0; margin: auto; width: 68px; height: 48px; display: grid; place-items: center; border-radius: 12px; background: #f00d; color: #fff; font-size: 22px; }
 #preview pre, #preview code { background: var(--bg2); border-radius: 4px; }
 #preview pre { padding: 10px; overflow: auto; }
 #preview code { padding: 1px 4px; }

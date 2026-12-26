@@ -433,11 +433,13 @@ fn render(root: &Path, text: &str) -> String {
             Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
                 Event::Start(Tag::Link { dest_url: link(link_type, dest_url).into(), link_type, title, id })
             }
-            // ![](youtube link) -> a player; the alt text inside it is dropped
+            // ![](youtube link) -> its thumbnail, opening the video in the browser; alt text dropped.
+            // ponytail: no inline player: YouTube refuses to play (error 153) without a Referer, and a
+            // tauri:// page sends none. Inline playback needs an http(s) page hosting the player.
             Event::Start(Tag::Image { ref dest_url, .. }) if youtube_id(dest_url).is_some() => {
                 video = true;
                 let id = youtube_id(dest_url).unwrap();
-                Event::InlineHtml(format!(r#"<iframe class="video" src="https://www.youtube-nocookie.com/embed/{id}" title="YouTube video" allow="encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>"#).into())
+                Event::InlineHtml(format!(r#"<a class="video" href="https://www.youtube.com/watch?v={id}" title="Play on YouTube"><img src="https://i.ytimg.com/vi/{id}/hqdefault.jpg" alt="YouTube video"></a>"#).into())
             }
             Event::End(TagEnd::Image) if video => {
                 video = false;
@@ -789,7 +791,8 @@ mod tests {
         assert_eq!(youtube_id("https://youtu.be/a\"onload=x"), None);
         assert_eq!(youtube_id("https://example.com/watch?v=abc"), None);
         let html = render(&std::env::temp_dir(), "![clip](https://youtu.be/jNQXAC9IVRw) [link](https://youtu.be/jNQXAC9IVRw)");
-        assert!(html.contains(r#"<iframe class="video" src="https://www.youtube-nocookie.com/embed/jNQXAC9IVRw""#), "{html}");
+        assert!(html.contains(r#"<a class="video" href="https://www.youtube.com/watch?v=jNQXAC9IVRw""#), "{html}");
+        assert!(html.contains(r#"src="https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg""#), "{html}");
         assert!(!html.contains("clip"), "alt text dropped: {html}");
         assert!(html.contains(r#"<a href="https://youtu.be/jNQXAC9IVRw">link</a>"#), "plain links stay links: {html}");
     }
